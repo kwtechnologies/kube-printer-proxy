@@ -26,7 +26,7 @@ if [ "${1:-}" = --check-in-container ]; then
   start=$(sfdisk -J "/img/$2" | grep -o '"start": *[0-9]*' | head -n1 | grep -o '[0-9]*$')
   m=/mnt/root
   mkdir -p "$m"
-  mount -o loop,ro,offset=$((start * 512)) "/img/$2" "$m"
+  mount -o loop,ro,noload,offset=$((start * 512)) "/img/$2" "$m"
   trap 'umount "$m"' EXIT
   # is <path> <owner:group> <octal mode>
   is() { [ "$(stat -c '%U:%G %a' "$m$1")" = "$2 $3" ] || fail "$1 is $(stat -c '%U:%G %a' "$m$1" 2>&1), want $2 $3"; }
@@ -36,7 +36,14 @@ if [ "${1:-}" = --check-in-container ]; then
   pass env-file
   is /usr/local/lib/printer-proxy/firstboot.sh root:root 755
   is /usr/local/lib/printer-proxy/update.sh root:root 755
-  bash -n "$m/usr/local/lib/printer-proxy/firstboot.sh" && bash -n "$m/usr/local/lib/printer-proxy/update.sh"
+  is /usr/local/lib/printer-proxy/boot-repair.sh root:root 755
+  for script in firstboot.sh boot-repair.sh update.sh; do
+    bash -n "$m/usr/local/lib/printer-proxy/$script" || fail "$script syntax"
+  done
+  cmp -s "$m/usr/local/lib/printer-proxy/firstboot.sh" /linux/image/firstboot.sh || fail firstboot-script
+  cmp -s "$m/usr/local/lib/printer-proxy/boot-repair.sh" /linux/image/boot-repair.sh || fail boot-repair-script
+  cmp -s "$m/usr/local/lib/printer-proxy/update.sh" /linux/update.sh || fail update-script
+  [ -f "$m/boot/armbianEnv.txt" ] || fail armbian-boot-env
   pass scripts
   is /etc/systemd/system/printer-proxy-firstboot.service root:root 644
   [ "$(readlink "$m/etc/systemd/system/multi-user.target.wants/printer-proxy-firstboot.service")" = \
@@ -58,7 +65,7 @@ fi
 check() {
   local img dir
   img=$(basename "$1"); dir=$(cd "$(dirname "$1")" && pwd -P)
-  docker run --rm --privileged -v "$here:/linux:ro" -v "$dir:/img:ro" \
+  docker run --rm --privileged -v "$here:/linux:ro" -v "$dir/$img:/img/$img:ro" \
     -v "$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2"):/in/site.env:ro" \
     debian:bookworm /linux/test-image.sh --check-in-container "$img"
 }
@@ -69,8 +76,8 @@ if [ "${1:-}" = --check ]; then
 fi
 
 t=$(mktemp -d)
-ctr=printer-proxy-image-test
-rootfs=printer-proxy-image-test:rootfs
+ctr=printer-proxy-image-test-$(basename "$t")
+rootfs=printer-proxy-image-test:$(basename "$t")
 cleanup() {
   [ -z "${KEEP:-}" ] || { echo "KEEP: container $ctr and $t left behind"; return; }
   docker rm -f "$ctr" >/dev/null 2>&1 || true
@@ -143,15 +150,49 @@ echo "== check the image"
 check "$t/test.img" "$t/test.env"
 
 echo "== boot the image's rootfs with systemd, run first boot"
+# Model the published legacy bundle without fetching a release: its installer
+# enables/starts the timer, and its bundled updater must never be invoked.
+legacy_bundle() {
+  local tag=$1 dir="$t/legacy-$1" out="$t/www/dl/$1"
+  "$here/package.sh" "$tag" "$out" >/dev/null
+  mkdir -p "$dir"
+  tar -xzf "$out/printer-proxy-linux-arm64.tar.gz" -C "$dir"
+  cat >>"$dir/install.sh" <<'EOF'
+systemctl enable printer-proxy-update.timer
+systemctl restart printer-proxy-update.timer
+EOF
+  cat >"$dir/update.sh" <<'EOF'
+#!/bin/sh
+echo "FAIL: legacy bundled updater invoked" >&2
+exit 97
+EOF
+  COPYFILE_DISABLE=1 tar -C "$dir" -czf "$out/printer-proxy-linux-arm64.tar.gz" .
+  (cd "$out" && { sha256sum printer-proxy-linux-arm64.tar.gz 2>/dev/null || shasum -a 256 printer-proxy-linux-arm64.tar.gz; } >printer-proxy-linux-arm64.tar.gz.sha256)
+}
 tag=v0.0.0-imagetest
-"$here/package.sh" "$tag" "$t/www/dl/$tag" >/dev/null
+next_tag=v0.0.1-imagetest
+legacy_bundle "$tag"
+legacy_bundle "$next_tag"
 mkdir -p "$t/www/api/releases"
-printf '{"tag_name":"%s","prerelease":false}\n' "$tag" >"$t/www/api/releases/latest"
+releases() {
+  printf '{"tag_name":"%s","prerelease":false}\n' "$1" >"$t/www/api/releases/latest"
+}
+releases "$tag"
 
 # Test-only units: point the updater at the local server, leave the container's
 # network to Docker (netplan generate still runs), skip hardware services.
 o=$t/overlay/etc/systemd/system
-mkdir -p "$o/printer-proxy-firstboot.service.d"
+mkdir -p "$o/printer-proxy-firstboot.service.d" "$o/printer-proxy-update.service.d" "$o/cloudflared-tunnel.service.d"
+# The package is installed, but a dummy boot must not attempt a tunnel connection.
+cat >"$o/cloudflared-tunnel.service.d/test.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/bin/sleep infinity
+EOF
+cat >"$o/printer-proxy-update.service.d/test.conf" <<'EOF'
+[Service]
+Environment=REPO_API=http://127.0.0.1:8000/api DOWNLOAD_BASE=http://127.0.0.1:8000/dl
+EOF
 cat >"$o/printer-proxy-firstboot.service.d/test.conf" <<'EOF'
 [Service]
 Environment=SKIP_NETPLAN_APPLY=1 REPO_API=http://127.0.0.1:8000/api DOWNLOAD_BASE=http://127.0.0.1:8000/dl
@@ -169,11 +210,14 @@ done
 docker run --rm --privileged -v "$t:/t:ro" debian:bookworm bash -c '
   set -e; apt-get -qq update >/dev/null && apt-get -qq install -y fdisk >/dev/null
   start=$(sfdisk -J /t/test.img | grep -o "\"start\": *[0-9]*" | head -n1 | grep -o "[0-9]*$")
-  mkdir /m && mount -o loop,ro,offset=$((start * 512)) /t/test.img /m
+  mkdir /m && mount -o loop,ro,noload,offset=$((start * 512)) /t/test.img /m
   tar -C /m -c . && umount /m' | docker import - "$rootfs" >/dev/null
 docker create --name "$ctr" --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
   -v "$t/www:/srv/www:ro" "$rootfs" /sbin/init >/dev/null
 docker cp "$t/overlay/." "$ctr:/" >/dev/null
+mkdir -p "$t/boot"
+printf 'verbosity=1\nextraargs=quiet fsck.repair=no loglevel=3\n' >"$t/boot/armbianEnv.txt"
+docker cp "$t/boot/armbianEnv.txt" "$ctr:/boot/armbianEnv.txt" >/dev/null
 docker start "$ctr" >/dev/null
 
 x() { docker exec "$ctr" "$@"; }
@@ -195,9 +239,13 @@ pass firstboot-done
 
 [ "$(x hostname)" = printer-proxy-test ] || fail hostname
 x readlink /etc/localtime | grep -q 'Asia/Hong_Kong$' || fail timezone
-# 03:00 HKT is 19:00 UTC.
-x systemctl show -P NextElapseUSecRealtime printer-proxy-update.timer | grep -q ' 03:00:00 HKT$' || fail timer-in-hkt
 pass hostname-timezone
+
+boot_repair() {
+  [ "$(x cat /boot/armbianEnv.txt)" = "$(printf 'verbosity=1\nextraargs=quiet loglevel=3 fsck.repair=yes')" ] || fail boot-repair
+}
+boot_repair
+pass boot-repair
 
 [ "$(x stat -c '%U %a' /home/kube/.ssh/authorized_keys)" = "kube 600" ] || fail authorized-keys-mode
 [ "$(x cat /home/kube/.ssh/authorized_keys)" = "$(cat "$t/key.pub")" ] || fail authorized-keys
@@ -221,7 +269,7 @@ pass network-config
 x dpkg -s cloudflared | grep -q '^Status: install ok installed' || fail cloudflared
 origins=$(x apt-config dump Unattended-Upgrade::Origins-Pattern | grep -c '^Unattended-Upgrade::Origins-Pattern:: ')
 [ "$origins" = 2 ] || fail "unattended origins: $origins, want 2"
-# Boot-time apt timers may hold the lock for a while.
+# Check the retained origin filter for explicit manual unattended-upgrade runs.
 for _ in $(seq 60); do
   uu=$(x unattended-upgrade --dry-run -d 2>&1 || true)
   [[ $uu == *"Lock file is already taken"* ]] || break
@@ -229,13 +277,38 @@ for _ in $(seq 60); do
 done
 grep -qE 'Allowed origins are: origin=Debian,codename=[a-z]+-security,label=Debian-Security, origin=cloudflared,codename=any$' \
   <<<"$uu" || fail unattended-origins
-[ "$(x apt-config dump APT::Periodic::Unattended-Upgrade)" = 'APT::Periodic::Unattended-Upgrade "1";' ] || fail periodic
+manual_only() {
+  for setting in Enable Update-Package-Lists Unattended-Upgrade; do
+    x apt-config dump "APT::Periodic::$setting" | grep -Fxq "APT::Periodic::$setting \"0\";" || fail "periodic-$setting"
+  done
+  for timer in printer-proxy-update.timer apt-daily.timer apt-daily-upgrade.timer; do
+    [ "$(x systemctl is-enabled "$timer" || true)" = disabled ] || fail "$timer not disabled"
+    [ "$(x systemctl is-active "$timer" || true)" = inactive ] || fail "$timer not inactive"
+  done
+}
+manual_only
 pass apt-cloudflared-unattended
 
 [ "$(x cat /opt/printer-proxy/current/VERSION)" = "$tag" ] || fail installed-version
 x curl -fsS http://127.0.0.1:9191/health | grep -q "\"$tag\"" || fail health
-x systemctl is-enabled printer-proxy-update.timer >/dev/null || fail update-timer
-pass bundle-installed
+for service in printer-proxy.service cloudflared-tunnel.service; do
+  x systemctl is-enabled "$service" >/dev/null || fail "$service not enabled"
+done
+pass legacy-bundle-installed
+baked_service() {
+  x systemctl show -p ExecStart --value printer-proxy-update.service |
+    grep -Fq 'path=/usr/local/lib/printer-proxy/update.sh ;' || fail baked-updater-path
+}
+baked_service
+# A manual run must actually upgrade, not just no-op, even though the active
+# bundle has a legacy updater and installs another timer-enabling bundle.
+releases "$next_tag"
+x systemctl start printer-proxy-update.service
+[ "$(x cat /opt/printer-proxy/current/VERSION)" = "$next_tag" ] || fail manual-upgrade-version
+x curl -fsS http://127.0.0.1:9191/health | grep -q "\"$next_tag\"" || fail manual-upgrade-health
+manual_only
+baked_service
+pass manual-updater-legacy-upgrade
 
 echo "== Wi-Fi values netplan rejects: first boot goes on Ethernet-only"
 x sed -i 's/^WIFI_PASSWORD=.*/WIFI_PASSWORD=short/' /etc/printer-proxy/env
@@ -248,9 +321,20 @@ if [ $rc = 0 ] && [[ $rerun == *"continuing Ethernet-only"* ]] && ! x grep -q wi
   fail wifi-fallback
 fi
 
+boot_repair
+manual_only
+pass retry-preserves-boot-policy
+
 docker restart "$ctr" >/dev/null
 wait_for 60 "first boot skipped after reboot" \
   sh -c "docker exec $ctr systemctl show -p ConditionResult printer-proxy-firstboot | grep -qx ConditionResult=no"
 pass runs-once
+manual_only
+baked_service
+x systemctl start test-release-server
+wait_for 10 "local release server after reboot" x curl -fsS http://127.0.0.1:8000/api/releases/latest
+x systemctl start printer-proxy-update.service # same-tag no-op via baked updater after reboot
+manual_only
+pass reboot-no-scheduling
 
 echo "all image tests passed"

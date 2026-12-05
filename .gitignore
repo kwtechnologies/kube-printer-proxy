@@ -5,3 +5,5 @@ dist/
 .DS_Store
 *.img
 *.img.xz
+*.img.part
+*.img.xz.part

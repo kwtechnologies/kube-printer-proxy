@@ -32,15 +32,22 @@ export PATH=$t/bin:$PATH
 
 python3 -m http.server -d "$www" -b 127.0.0.1 8000 >/dev/null 2>&1 &
 server=$!
-trap 'kill $server' EXIT
+trap 'kill "$server"; rm -rf "$t"' EXIT
 until curl -fs http://127.0.0.1:8000/ >/dev/null; do sleep 0.2; done
 
-# bundle <tag> [version its /health reports] [--no-updater]
+# bundle <tag> [version its /health reports] [--no-updater|--legacy-timer]
 bundle() {
   local d=$t/build/$1
   mkdir -p "$d" "$www/dl/$1"
   cp "$here"/install.sh "$here"/update.sh "$here"/*.service "$here"/*.timer "$d/"
   if [ "${3:-}" = --no-updater ]; then rm "$d"/printer-proxy-update.*; fi
+  if [ "${3:-}" = --legacy-timer ]; then
+    # Model a pre-policy installer, which can start the timer on rollback.
+    cat >>"$d/install.sh" <<'EOF'
+systemctl enable printer-proxy-update.timer
+systemctl restart printer-proxy-update.timer
+EOF
+  fi
   echo "$1" >"$d/VERSION"
   printf '#!/bin/sh\necho '\''{"status":"ok","version":"%s"}'\''\n' "${2:-$1}" >"$d/printer-proxy"
   chmod 755 "$d" "$d/printer-proxy"
@@ -61,6 +68,10 @@ health() { curl -fsS "$HEALTH_URL"; }
 kept() { (cd "$PREFIX/releases" && echo *); }
 snapshot() { find "$PREFIX" "$SYSTEMD_DIR" -mindepth 1 -printf '%p %s %T@ %l\n' | sort; }
 pass() { echo "PASS $1"; }
+manual_only() {
+  grep -qx "systemctl disable --now printer-proxy-update.timer" "$t/systemctl.log" || fail timer-not-disabled
+  if grep -Eq '^systemctl (enable|start|restart) .*\.timer([[:space:]]|$)' "$t/systemctl.log"; then fail timer-scheduled; fi
+}
 fail() { echo "FAIL $1" >&2; exit 1; }
 # update [script]: run the updater, keep exit code in $rc and output in $out
 update() {
@@ -76,6 +87,9 @@ if [ $rc = 0 ] && [ "$(installed)" = v1 ] && health | grep -q "\"v1\""; then pas
 channel stable
 if [ -f "$SYSTEMD_DIR/printer-proxy-update.timer" ] && grep -q printer-proxy-update.service "$PREFIX/units.list"; then pass units-installed; else fail units-installed; fi
 
+manual_only
+pass first-boot-manual-only
+
 echo "== (a) up to date: no-op"
 before=$(snapshot); : >"$t/systemctl.log"
 update
@@ -85,6 +99,9 @@ echo "== (b) new release installs"
 bundle v2; releases v2 v2
 update
 if [ $rc = 0 ] && [ "$(installed)" = v2 ] && health | grep -q "\"v2\"" && [ "$(kept)" = "v1 v2" ]; then pass b-installed; else fail b-installed; fi
+
+manual_only
+pass upgrade-manual-only
 
 echo "== (c) bad sha256: abort, nothing changed"
 bundle v3; releases v3 v3
@@ -98,6 +115,10 @@ bundle v4 v2; releases v4 v4
 update
 if [ $rc != 0 ] && [[ $out == *"rolling back to v2"* ]] && [ "$(installed)" = v2 ] && health | grep -q "\"v2\"" &&
   [ ! -e "$PREFIX/releases/v4" ] && [ ! -e "$PREFIX/rollback-to" ]; then pass d-rolled-back; else fail d-rolled-back; fi
+
+# The bad-checksum test cleared the log before the failed upgrade/rollback.
+manual_only
+pass rollback-manual-only
 
 echo "== (e) stable ignores pre-release, pre picks it"
 bundle v5-rc1; releases v2 v5-rc1
@@ -158,5 +179,22 @@ if [ $rc != 0 ] && [[ $out == *"ROLLBACK UNHEALTHY: v10-rc1"* ]] && [ "$(install
 releases v2 v12-rc1
 update
 if [ $rc = 0 ] && [ "$(installed)" = v12-rc1 ] && health | grep -q "\"v12-rc1\""; then pass fix-forward; else fail fix-forward; fi
+
+echo "== legacy timer bundle: disable after install and rollback to it"
+bundle v13-rc1 v13-rc1 --legacy-timer
+releases v2 v13-rc1
+: >"$t/systemctl.log"
+update
+if [ $rc = 0 ] && [ "$(installed)" = v13-rc1 ] &&
+  [ "$(grep 'printer-proxy-update.timer' "$t/systemctl.log" | tail -n1)" = 'systemctl disable --now printer-proxy-update.timer' ]; then
+  pass legacy-install-manual-only
+else fail legacy-install-manual-only; fi
+bundle v14-rc1 broken; releases v2 v14-rc1
+: >"$t/systemctl.log"
+update
+if [ $rc != 0 ] && [ "$(installed)" = v13-rc1 ] &&
+  [ "$(grep 'printer-proxy-update.timer' "$t/systemctl.log" | tail -n1)" = 'systemctl disable --now printer-proxy-update.timer' ]; then
+  pass legacy-rollback-manual-only
+else fail legacy-rollback-manual-only; fi
 
 echo "all update tests passed"

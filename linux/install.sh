@@ -70,14 +70,15 @@ printf '%s\n' "${units[@]}" >"$PREFIX/units.list"
 
 if have_systemctl; then
   systemctl daemon-reload
-  systemctl enable "${units[@]}"
+  # Only the runtime services start automatically. The updater remains a
+  # manually triggered oneshot; stop/disable any timer from this or an older bundle.
+  for u in "${units[@]}"; do
+    case $u in *.timer) systemctl disable --now "$u" ;; esac
+  done
+  systemctl enable printer-proxy.service cloudflared-tunnel.service
   # The proxy gates success (updater polls /health); cloudflared only warns.
   systemctl restart printer-proxy.service
   systemctl restart cloudflared-tunnel.service || echo "install.sh: cloudflared restart failed" >&2
-  # Restart (not start) timers so a changed schedule applies; oneshots are left alone.
-  for u in "${units[@]}"; do
-    case $u in *.timer) systemctl restart "$u" ;; esac
-  done
 else
   echo "install.sh: systemctl skipped" >&2
 fi

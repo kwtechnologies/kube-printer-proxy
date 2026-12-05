@@ -1,7 +1,8 @@
 [Unit]
-Description=Nightly printer-proxy self-update
+Description=Legacy printer-proxy update timer (disabled; updates are manual)
 
 [Timer]
+# Retained for compatibility; install.sh disables this unit.
 # Device local time (Asia/Hong_Kong). Persistent: run at boot if 03:00 was missed.
 OnCalendar=*-*-* 03:00
 Persistent=true

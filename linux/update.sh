@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly self-update. Run as root (printer-proxy-update.service).
+# Manual self-update. Run as root (printer-proxy-update.service).
 #
 #   0. $PREFIX/rollback-to left by an interrupted run: roll back first, exit 1.
 #   1. CHANNEL from $ENV_FILE (missing file or key: stable). stable =
@@ -46,12 +46,24 @@ wait_health() {
   return 1
 }
 
+# Older bundles can still enable their timer. Enforce manual-only scheduling
+# after running their installer (even when it fails), including on rollback.
+install_bundle() {
+  local rc=0 unit=printer-proxy-update.timer
+  bash "$1" || rc=$?
+  if [ "${SKIP_SYSTEMCTL:-}" != 1 ] && command -v systemctl >/dev/null &&
+    [ -f "${SYSTEMD_DIR:-/etc/systemd/system}/$unit" ]; then
+    systemctl disable --now "$unit" || return 1
+  fi
+  return "$rc"
+}
+
 # rollback <to> <failed>: reinstall <to>, delete <failed>, exit 1. The marker
 # stays until <to>'s install.sh succeeds, so the next run retries it. After
 # that it goes even if <to> is unhealthy, so a newer tag can still land.
 rollback() {
   echo "<3>update.sh: UPDATE FAILED: $2 did not come up healthy, rolling back to $1" >&2
-  bash "$PREFIX/releases/$1/install.sh" || die "ROLLBACK FAILED: $1 install.sh exited non-zero"
+  install_bundle "$PREFIX/releases/$1/install.sh" || die "ROLLBACK FAILED: $1 install.sh exited non-zero"
   rm -rf "$marker" "$PREFIX/releases/$2" "$PREFIX/releases/$2.tmp"
   wait_health "$1" || die "ROLLBACK UNHEALTHY: $1 does not report itself on $HEALTH_URL"
   die "rolled back to $1 after failed update to $2"
@@ -118,7 +130,7 @@ main() {
 
   # From here until /health confirms, a kill leaves the marker for the next run.
   if [ -n "$cur" ]; then echo "$cur $tag" >"$marker"; fi
-  if bash "$work/bundle/install.sh" && wait_health "$tag"; then
+  if install_bundle "$work/bundle/install.sh" && wait_health "$tag"; then
     rm -f "$marker"
     log "installed $tag"
     local d

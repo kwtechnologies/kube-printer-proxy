@@ -15,6 +15,7 @@
 # The Armbian image is one ext4 partition macOS cannot write, so the image work
 # runs in a privileged debian:bookworm container (loop mount).
 set -euo pipefail
+umask 077
 
 # Armbian 25.5.1, Debian 12 bookworm, minimal, kernel 6.12 (current). Armbian
 # no longer lists bookworm for this board (only trixie rolling builds), so this
@@ -91,7 +92,7 @@ if [ "${1:-}" = --in-container ]; then
 
   install -d -m 755 "$m/etc/printer-proxy" "$m/usr/local/lib/printer-proxy"
   install -m 600 /in/site.env "$m/etc/printer-proxy/env"
-  install -m 755 /linux/image/firstboot.sh /linux/update.sh "$m/usr/local/lib/printer-proxy/"
+  install -m 755 /linux/image/firstboot.sh /linux/image/boot-repair.sh /linux/update.sh "$m/usr/local/lib/printer-proxy/"
   install -m 644 /linux/image/printer-proxy-firstboot.service "$m/etc/systemd/system/"
   ln -sfn /etc/systemd/system/printer-proxy-firstboot.service \
     "$m/etc/systemd/system/multi-user.target.wants/printer-proxy-firstboot.service"
@@ -157,11 +158,12 @@ OUT=${OUT:-printer-proxy-$site.img}
 outdir=$(cd "$(dirname "$OUT")" && pwd -P)
 out=$outdir/$(basename "$OUT")
 trap 'rm -f "$out.part"' EXIT
+rm -f "$out.part"
 img_dir=$(cd "$(dirname "$image")" && pwd -P)
 env_abs=$(cd "$(dirname "$env_file")" && pwd -P)/$(basename "$env_file")
 
 docker run --rm --privileged -e EXPECTED_CODENAME="$EXPECTED_CODENAME" \
-  -v "$here:/linux:ro" -v "$env_abs:/in/site.env:ro" -v "$img_dir:/in/image:ro" -v "$outdir:/out" \
+  -v "$here:/linux:ro" -v "$env_abs:/in/site.env:ro" -v "$img_dir/$(basename "$image"):/in/image/$(basename "$image"):ro" -v "$outdir:/out" \
   debian:bookworm /linux/build-image.sh --in-container "$(basename "$image")" "$(basename "$OUT")"
 chmod 600 "$out.part"
 mv "$out.part" "$out"
