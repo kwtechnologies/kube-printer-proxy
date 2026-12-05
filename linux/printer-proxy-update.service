@@ -1,12 +1,12 @@
 [Unit]
-Description=printer-proxy self-update (see update.sh)
+Description=printer-proxy manual update (see update.sh)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 ExecStart=/opt/printer-proxy/current/update.sh
-# Oneshots default to no start timeout; a hung systemctl would block the timer forever.
+# Oneshots default to no start timeout; bound the duration of a manual update.
 TimeoutStartSec=15min
 # Runs as root: writes releases and units and drives systemd over D-Bus, so no
 # User=, PrivateNetwork= or CapabilityBoundingSet=. "-": the env file is optional.

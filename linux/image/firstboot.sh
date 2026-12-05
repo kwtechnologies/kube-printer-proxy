@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # First boot of a provisioned Armbian image (printer-proxy-firstboot.service).
-# Baked by build-image.sh into /usr/local/lib/printer-proxy/ with update.sh.
+# Baked by build-image.sh into /usr/local/lib/printer-proxy/ with boot-repair.sh and update.sh.
 #
 # Every step is idempotent: a failed run is retried by the unit, and the next
 # attempt redoes everything. $DONE is written only after the last step, so
@@ -21,6 +21,54 @@ get() { sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1; }
 yq() { printf "'%s'" "${1//\'/\'\'}"; }
 
 [ -f "$ENV_FILE" ] || { echo "firstboot: $ENV_FILE missing" >&2; exit 1; }
+
+log "filesystem repair on subsequent boots"
+bash "$here/boot-repair.sh"
+
+log "disabling scheduled updates"
+# Stop timers before waiting for the network or running apt. Repeat after
+# installing packages in case a package's maintainer scripts enabled a timer.
+disable_apt_timers() {
+  systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+}
+disable_apt_timers
+if [ -f /etc/systemd/system/printer-proxy-update.timer ]; then
+  systemctl disable --now printer-proxy-update.timer
+fi
+
+# The channel may still resolve to a legacy bundle (v0.3.0). Keep the manual
+# service on the reviewed baked updater, even when a legacy install replaces
+# its base unit. Gate service starts until provisioning has finished: the
+# legacy installer can briefly start its timer before update.sh disarms it.
+install -d -m 755 /etc/systemd/system/printer-proxy-update.service.d
+cat >/etc/systemd/system/printer-proxy-update.service.d/10-baked-updater.conf <<'EOF'
+[Unit]
+ConditionPathExists=/var/lib/printer-proxy/firstboot.done
+
+[Service]
+ExecStart=
+ExecStart=/usr/local/lib/printer-proxy/update.sh
+EOF
+systemctl daemon-reload
+
+# Sorts after Armbian's 02-armbian-periodic and Debian's 50unattended-upgrades:
+# the later scalar wins, and #clear drops their origin lists (which include
+# Armbian's kernel/BSP packages and Debian point releases).
+cat >/etc/apt/apt.conf.d/52printer-proxy <<'EOF'
+// printer-proxy: quiet-time updates only; manual unattended-upgrade scopes origins.
+APT::Periodic::Enable "0";
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Unattended-Upgrade "0";
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+        "origin=cloudflared,codename=any";
+};
+// A cloudflared upgrade only takes effect once the tunnel restarts. Restart
+// only when the binary is newer than the running process: this hook runs after
+// every dpkg call, and restarting each time drops the tunnel on every upgrade.
+DPkg::Post-Invoke { "[ /usr/bin/cloudflared -nt /proc/$(systemctl show -p MainPID --value cloudflared-tunnel.service) ] && systemctl try-restart cloudflared-tunnel.service >/dev/null 2>&1 || true"; };
+EOF
 
 log "hostname, timezone"
 host=$(get DEVICE_HOSTNAME); host=${host:-printer-proxy}
@@ -125,28 +173,11 @@ dpkg --configure -a || echo "<4>firstboot: dpkg --configure -a keeps failing (er
 # exit non-zero; install still fails if the lists it needs are missing.
 apt-get -o DPkg::Lock::Timeout=300 update || log "apt-get update had errors, trying the install anyway"
 apt-get -o DPkg::Lock::Timeout=300 install -y cloudflared unattended-upgrades
-# Sorts after Armbian's 02-armbian-periodic and Debian's 50unattended-upgrades:
-# the later scalar wins, and #clear drops their origin lists (which include
-# Armbian's kernel/BSP packages and Debian point releases).
-cat >/etc/apt/apt.conf.d/52printer-proxy <<'EOF'
-// printer-proxy: daily security updates, Debian security + cloudflared only.
-APT::Periodic::Enable "1";
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-#clear Unattended-Upgrade::Origins-Pattern;
-Unattended-Upgrade::Origins-Pattern {
-        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
-        "origin=cloudflared,codename=any";
-};
-// A cloudflared upgrade only takes effect once the tunnel restarts. Restart
-// only when the binary is newer than the running process: this hook runs after
-// every dpkg call, and restarting each time drops the tunnel on every upgrade.
-DPkg::Post-Invoke { "[ /usr/bin/cloudflared -nt /proc/$(systemctl show -p MainPID --value cloudflared-tunnel.service) ] && systemctl try-restart cloudflared-tunnel.service >/dev/null 2>&1 || true"; };
-EOF
+disable_apt_timers
 
 log "installing printer-proxy (channel $(get CHANNEL))"
-# Not via printer-proxy-update.service: that unit is sandboxed for nightly
-# runs. update.sh reads CHANNEL itself and, with nothing installed, installs.
+# Not via printer-proxy-update.service: that unit is sandboxed for manual
+# update runs. update.sh reads CHANNEL itself and, with nothing installed, installs.
 bash "$here/update.sh"
 
 mkdir -p "${DONE%/*}"
